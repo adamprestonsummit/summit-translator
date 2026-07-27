@@ -1,24 +1,24 @@
 """
 Summit Media — Ad Copy Translator
 Translates Google Ads Headlines, Descriptions and Search Themes from English
-into a target language, respecting Google Ads character limits, and back-
-translates into English so changes can be checked.
+into a target language, respecting character limits, and back-translates into
+English so any changes can be checked.
 """
 
 from __future__ import annotations
 
-import base64
 import io
 import json
 import os
 import re
 import time
-from pathlib import Path
 
 import pandas as pd
 import streamlit as st
 from google import genai
 from google.genai import types
+
+from logo import LOGO_DATA_URI
 
 # --------------------------------------------------------------------------
 # Config
@@ -65,57 +65,39 @@ COLUMN_ALIASES = {
 SUMMIT_ORANGE = "#D93A0E"
 SUMMIT_NAVY = "#3E405B"
 
-st.set_page_config(
-    page_title="Summit | Ad Copy Translator",
-    page_icon="assets/summit-logo.png",
-    layout="wide",
-)
+st.set_page_config(page_title="Summit | Ad Copy Translator", page_icon="🔶", layout="wide")
 
 # --------------------------------------------------------------------------
 # Branding
 # --------------------------------------------------------------------------
 
-LOGO_PATH = Path(__file__).parent / "assets" / "summit-logo.png"
-
-
-def logo_data_uri() -> str:
-    if LOGO_PATH.exists():
-        return "data:image/png;base64," + base64.b64encode(LOGO_PATH.read_bytes()).decode()
-    return ""
-
-
 st.markdown(
     f"""
     <style>
-      :root {{
-        --summit-orange: {SUMMIT_ORANGE};
-        --summit-navy: {SUMMIT_NAVY};
-      }}
       .stApp {{ background: #FFFFFF; }}
-      h1, h2, h3, h4 {{ color: var(--summit-navy); letter-spacing: -0.02em; }}
+      h1, h2, h3, h4 {{ color: {SUMMIT_NAVY}; letter-spacing: -0.02em; }}
       .summit-header {{
         display: flex; align-items: center; gap: 1.1rem;
-        border-bottom: 3px solid var(--summit-orange);
+        border-bottom: 3px solid {SUMMIT_ORANGE};
         padding: 0.25rem 0 1.1rem 0; margin-bottom: 1.6rem;
       }}
-      .summit-header img {{ height: 54px; }}
+      .summit-header img {{ height: 46px; width: auto; }}
       .summit-header .title {{ font-size: 1.9rem; font-weight: 700;
-        color: var(--summit-navy); line-height: 1.1; }}
+        color: {SUMMIT_NAVY}; line-height: 1.1; }}
       .summit-header .sub {{ font-size: 0.95rem; color: #6b6e85; margin-top: 0.15rem; }}
       .stButton > button, .stDownloadButton > button {{
-        background: var(--summit-orange); color: #fff; border: 0;
+        background: {SUMMIT_ORANGE}; color: #fff; border: 0;
         border-radius: 4px; font-weight: 600; padding: 0.55rem 1.4rem;
       }}
       .stButton > button:hover, .stDownloadButton > button:hover {{
         background: #b52f0b; color: #fff;
       }}
       [data-testid="stSidebar"] {{ background: #F5F5F7; border-right: 1px solid #e4e4ea; }}
-      [data-testid="stMetricValue"] {{ color: var(--summit-navy); }}
-      .stProgress > div > div > div > div {{ background-color: var(--summit-orange); }}
+      .stProgress > div > div > div > div {{ background-color: {SUMMIT_ORANGE}; }}
       footer {{ visibility: hidden; }}
     </style>
     <div class="summit-header">
-      <img src="{logo_data_uri()}" alt="Summit Media" />
+      <img src="{LOGO_DATA_URI}" alt="Summit Media" />
       <div>
         <div class="title">Ad Copy Translator</div>
         <div class="sub">Headlines, Descriptions &amp; Search Themes — translated, length-checked, back-translated.</div>
@@ -130,6 +112,10 @@ st.markdown(
 # --------------------------------------------------------------------------
 
 
+class ModelError(RuntimeError):
+    """Raised when the model can't be reached or won't return usable JSON."""
+
+
 @st.cache_resource(show_spinner=False)
 def get_client() -> genai.Client:
     api_key = st.secrets.get("GEMINI_API_KEY", os.environ.get("GEMINI_API_KEY", ""))
@@ -139,31 +125,81 @@ def get_client() -> genai.Client:
             "(Manage app → Settings → Secrets)."
         )
         st.stop()
-    return genai.Client(api_key=api_key)
+    return genai.Client(api_key=str(api_key).strip())
 
 
-def call_model(prompt: str, temperature: float = 0.2, retries: int = 3) -> dict:
-    """Send a prompt, expect a JSON object back."""
+def build_config(temperature: float) -> types.GenerateContentConfig:
+    """Thinking is disabled — on 2.5 Flash it eats the output budget and can
+    return an empty body, which is what an unexplained JSON error usually is."""
+    base = dict(
+        temperature=temperature,
+        response_mime_type="application/json",
+        max_output_tokens=4096,
+    )
+    try:
+        return types.GenerateContentConfig(
+            thinking_config=types.ThinkingConfig(thinking_budget=0), **base
+        )
+    except (TypeError, AttributeError):
+        return types.GenerateContentConfig(**base)
+
+
+def extract_json(text: str) -> dict:
+    text = re.sub(r"^```(?:json)?", "", text.strip()).strip()
+    text = re.sub(r"```$", "", text).strip()
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        match = re.search(r"\{.*\}", text, re.S)
+        if match:
+            return json.loads(match.group(0))
+        raise
+
+
+def call_model(prompt: str, temperature: float = 0.2, retries: int = 4) -> dict:
     client = get_client()
-    last_error = None
+    attempts: list[str] = []
+
     for attempt in range(retries):
         try:
             response = client.models.generate_content(
-                model=MODEL,
-                contents=prompt,
-                config=types.GenerateContentConfig(
-                    temperature=temperature,
-                    response_mime_type="application/json",
-                    max_output_tokens=1024,
-                ),
+                model=MODEL, contents=prompt, config=build_config(temperature)
             )
             text = (response.text or "").strip()
-            text = re.sub(r"^```(?:json)?|```$", "", text).strip()
-            return json.loads(text)
+            if not text:
+                reason = "unknown"
+                try:
+                    reason = str(response.candidates[0].finish_reason)
+                except Exception:  # noqa: BLE001
+                    pass
+                raise ModelError(f"empty response from the model (finish reason: {reason})")
+            return extract_json(text)
+
         except Exception as exc:  # noqa: BLE001
-            last_error = exc
-            time.sleep(1.5 * (attempt + 1))
-    raise RuntimeError(f"Gemini request failed after {retries} attempts: {last_error}")
+            message = f"{type(exc).__name__}: {exc}"
+            attempts.append(f"attempt {attempt + 1} — {message}")
+            lowered = message.lower()
+
+            if any(k in lowered for k in ("api key", "unauthenticated", "permission denied", "401", "403")):
+                raise ModelError(
+                    "The API key was rejected. Check GEMINI_API_KEY in your Streamlit "
+                    "secrets — it should be a Google AI Studio key with no quotes or "
+                    "spaces around it."
+                ) from exc
+
+            if "not found" in lowered and "model" in lowered:
+                raise ModelError(
+                    f"The model '{MODEL}' isn't available to this key. Try "
+                    "'gemini-2.0-flash' by changing MODEL at the top of app.py."
+                ) from exc
+
+            # Rate limits and transient server errors: back off harder.
+            if any(k in lowered for k in ("429", "resource_exhausted", "quota", "rate limit")):
+                time.sleep([8, 20, 40, 60][min(attempt, 3)])
+            else:
+                time.sleep(2 * (attempt + 1))
+
+    raise ModelError("Gemini didn't return a usable response.\n\n" + "\n".join(attempts))
 
 
 # --------------------------------------------------------------------------
@@ -173,52 +209,74 @@ def call_model(prompt: str, temperature: float = 0.2, retries: int = 3) -> dict:
 BRIEF = (
     "You are a senior localisation copywriter for a UK performance marketing agency, "
     "working on Google Ads copy. You translate marketing copy so it reads naturally to "
-    "a native speaker, keeping the persuasive intent, tone and any brand names, product "
+    "a native speaker, keeping the persuasive intent, tone, and any brand names, product "
     "names, model numbers, URLs and prices exactly as they are."
 )
 
 
-def translate_direct(text: str, language: str, field: str) -> str:
+def translate_row(headline: str, description: str, theme: str, language: str) -> dict:
+    """One call for all three fields — fewer calls means fewer rate-limit failures."""
     prompt = f"""{BRIEF}
 
-Translate the following English Google Ads {field} into {language}.
-Produce the most faithful, natural translation you can. Do NOT shorten,
-summarise, rewrite or "optimise" it at this stage.
+Translate each of the following English Google Ads fields into {language}.
+Give the most faithful, natural translation you can. Do NOT shorten, summarise,
+rewrite or "optimise" anything at this stage. If a field is empty, return an
+empty string for it.
 
-English {field}: "{text}"
+Headline: "{headline}"
+Description: "{description}"
+Search theme: "{theme}"
 
-Return only JSON: {{"translation": "<your translation>"}}"""
-    return str(call_model(prompt)["translation"]).strip()
+Return only JSON, exactly this shape:
+{{"headline": "...", "description": "...", "search_theme": "..."}}"""
+
+    data = call_model(prompt)
+    return {
+        "headline": str(data.get("headline", "") or "").strip(),
+        "description": str(data.get("description", "") or "").strip(),
+        "search_theme": str(data.get("search_theme", "") or "").strip(),
+    }
 
 
-def shorten(text_en: str, current: str, language: str, field: str, limit: int, attempt: int) -> str:
+def shorten(source_en: str, current: str, language: str, field: str, limit: int, attempt: int) -> str:
+    nudge = "Your previous attempt was still too long — cut harder this time." if attempt > 1 else ""
     prompt = f"""{BRIEF}
 
 This {language} Google Ads {field} is too long for the ad format.
 
-English source: "{text_en}"
+English source: "{source_en}"
 Current {language} version: "{current}" ({len(current)} characters)
 Hard limit: {limit} characters, including spaces and punctuation.
 
 Rewrite it in {language} so it is {limit} characters or fewer. Keep the core
 message, offer and call to action. You may use shorter synonyms, drop filler
 words, or restructure the phrase. Do not use ellipses, do not abbreviate brand
-names, and do not leave the phrase mid-sentence. Count characters carefully.
-{"Your previous attempt was still too long — be more aggressive this time." if attempt > 1 else ""}
+names, and do not leave the phrase mid-sentence. Count the characters carefully
+before answering. {nudge}
 
-Return only JSON: {{"translation": "<rewritten text>", "characters": <integer character count>}}"""
-    return str(call_model(prompt, temperature=0.4)["translation"]).strip()
+Return only JSON: {{"translation": "...", "characters": <integer>}}"""
+
+    return str(call_model(prompt, temperature=0.4).get("translation", "") or "").strip()
 
 
-def back_translate(text: str, language: str, field: str) -> str:
-    prompt = f"""Translate the following {language} Google Ads {field} into English.
-Be literal and faithful so a reviewer can see exactly what the {language} copy says.
-Do not improve or embellish it.
+def back_translate_row(headline: str, description: str, theme: str, language: str) -> dict:
+    prompt = f"""Translate each of these {language} Google Ads fields into English.
+Be literal and faithful so a reviewer can see exactly what the {language} copy
+says. Do not improve or embellish. If a field is empty, return an empty string.
 
-{language} {field}: "{text}"
+Headline: "{headline}"
+Description: "{description}"
+Search theme: "{theme}"
 
-Return only JSON: {{"translation": "<literal English translation>"}}"""
-    return str(call_model(prompt, temperature=0.0)["translation"]).strip()
+Return only JSON, exactly this shape:
+{{"headline": "...", "description": "...", "search_theme": "..."}}"""
+
+    data = call_model(prompt, temperature=0.0)
+    return {
+        "headline": str(data.get("headline", "") or "").strip(),
+        "description": str(data.get("description", "") or "").strip(),
+        "search_theme": str(data.get("search_theme", "") or "").strip(),
+    }
 
 
 def hard_trim(text: str, limit: int) -> str:
@@ -228,41 +286,19 @@ def hard_trim(text: str, limit: int) -> str:
     return cut if cut else text[:limit]
 
 
-def process_field(text: str, language: str, field: str, limit: int | None, cache: dict) -> dict:
-    """Translate one cell, enforce the limit, then back-translate."""
-    text = (text or "").strip()
-    if not text:
-        return {"original": "", "translated": "", "back": "", "chars": 0,
-                "within": True, "adjusted": "No"}
+def enforce_limit(source_en: str, translated: str, language: str, field: str, limit: int) -> tuple[str, str]:
+    """Returns (final_text, adjusted_label)."""
+    if not translated or len(translated) <= limit:
+        return translated, "No"
 
-    key = (text, language, field, limit)
-    if key in cache:
-        return cache[key]
-
-    translated = translate_direct(text, language, field)
-    adjusted = "No"
-
-    if limit and len(translated) > limit:
-        adjusted = "Yes — shortened to fit"
-        for attempt in range(1, 4):
-            candidate = shorten(text, translated, language, field, limit, attempt)
+    for attempt in range(1, 4):
+        candidate = shorten(source_en, translated, language, field, limit, attempt)
+        if candidate:
             translated = candidate
-            if len(translated) <= limit:
-                break
-        if len(translated) > limit:
-            translated = hard_trim(translated, limit)
-            adjusted = "Yes — trimmed (needs review)"
+        if len(translated) <= limit:
+            return translated, "Yes — shortened to fit"
 
-    result = {
-        "original": text,
-        "translated": translated,
-        "back": back_translate(translated, language, field),
-        "chars": len(translated),
-        "within": (limit is None) or (len(translated) <= limit),
-        "adjusted": adjusted,
-    }
-    cache[key] = result
-    return result
+    return hard_trim(translated, limit), "Yes — trimmed (needs review)"
 
 
 # --------------------------------------------------------------------------
@@ -280,7 +316,7 @@ def normalise_columns(df: pd.DataFrame) -> pd.DataFrame:
     for required in ("Headlines", "Descriptions", "Search Themes"):
         if required not in df.columns:
             df[required] = ""
-    return df[["Headlines", "Descriptions", "Search Themes"]].fillna("")
+    return df[["Headlines", "Descriptions", "Search Themes"]].fillna("").astype(str)
 
 
 def read_csv(uploaded) -> pd.DataFrame:
@@ -321,6 +357,22 @@ with st.sidebar:
     st.caption("Search Themes are translated without a limit.")
 
     st.divider()
+    pause = st.slider(
+        "Pause between rows (seconds)", 0.0, 10.0, 0.0, 0.5,
+        help="Raise this if you hit rate limits on the free Gemini tier.",
+    )
+
+    st.divider()
+    if st.button("Test connection"):
+        with st.spinner("Calling Gemini…"):
+            try:
+                reply = call_model(
+                    'Reply with only this JSON: {"status": "ok"}', retries=1
+                )
+                st.success(f"Connected. Model replied: {reply}")
+            except ModelError as exc:
+                st.error(str(exc))
+
     st.download_button(
         "Download CSV template",
         SAMPLE.to_csv(index=False).encode("utf-8-sig"),
@@ -350,9 +402,11 @@ except Exception as exc:  # noqa: BLE001
     st.stop()
 
 df = normalise_columns(raw)
-df = df[(df["Headlines"].str.strip() != "") |
-        (df["Descriptions"].str.strip() != "") |
-        (df["Search Themes"].str.strip() != "")].reset_index(drop=True)
+df = df[
+    (df["Headlines"].str.strip() != "")
+    | (df["Descriptions"].str.strip() != "")
+    | (df["Search Themes"].str.strip() != "")
+].reset_index(drop=True)
 
 if df.empty:
     st.warning("No rows with content found. Check the column headings and try again.")
@@ -362,74 +416,110 @@ st.success(f"{len(df)} rows loaded.")
 with st.expander("Preview upload"):
     st.dataframe(df, use_container_width=True, hide_index=True)
 
-over_headline = (df["Headlines"].str.len() > headline_limit).sum()
-over_description = (df["Descriptions"].str.len() > description_limit).sum()
+over_headline = int((df["Headlines"].str.len() > headline_limit).sum())
+over_description = int((df["Descriptions"].str.len() > description_limit).sum())
 if over_headline or over_description:
     st.warning(
-        f"Heads up — {over_headline} English headline(s) and {over_description} "
-        "English description(s) already exceed the limit before translation."
+        f"Heads up — {over_headline} English headline(s) and {over_description} English "
+        "description(s) already exceed the limit before translation."
     )
 
 if st.button("Translate", type="primary"):
-    cache: dict = {}
-    rows = []
+    rows: list[dict] = []
+    failed: list[str] = []
     progress = st.progress(0.0, text="Translating…")
     status = st.empty()
 
-    try:
-        for i, row in df.iterrows():
-            h = process_field(row["Headlines"], target, "headline", headline_limit, cache)
-            d = process_field(row["Descriptions"], target, "description", description_limit, cache)
-            s = process_field(row["Search Themes"], target, "search theme", None, cache)
+    for i, row in df.iterrows():
+        headline_en = row["Headlines"].strip()
+        description_en = row["Descriptions"].strip()
+        theme_en = row["Search Themes"].strip()
+
+        try:
+            translated = translate_row(headline_en, description_en, theme_en, target)
+
+            headline_t, headline_adj = enforce_limit(
+                headline_en, translated["headline"], target, "headline", headline_limit
+            )
+            description_t, description_adj = enforce_limit(
+                description_en, translated["description"], target, "description", description_limit
+            )
+            theme_t = translated["search_theme"]
+
+            back = back_translate_row(headline_t, description_t, theme_t, target)
 
             rows.append({
-                "Headline (English)": h["original"],
-                f"Headline ({language})": h["translated"],
-                "Headline (Back to English)": h["back"],
-                "Headline Chars": h["chars"],
-                "Headline Within Limit": "Yes" if h["within"] else "No",
-                "Headline Adjusted": h["adjusted"],
-                "Description (English)": d["original"],
-                f"Description ({language})": d["translated"],
-                "Description (Back to English)": d["back"],
-                "Description Chars": d["chars"],
-                "Description Within Limit": "Yes" if d["within"] else "No",
-                "Description Adjusted": d["adjusted"],
-                "Search Theme (English)": s["original"],
-                f"Search Theme ({language})": s["translated"],
-                "Search Theme (Back to English)": s["back"],
+                "Headline (English)": headline_en,
+                f"Headline ({language})": headline_t,
+                "Headline (Back to English)": back["headline"],
+                "Headline Chars": len(headline_t),
+                "Headline Within Limit": "Yes" if len(headline_t) <= headline_limit else "No",
+                "Headline Adjusted": headline_adj,
+                "Description (English)": description_en,
+                f"Description ({language})": description_t,
+                "Description (Back to English)": back["description"],
+                "Description Chars": len(description_t),
+                "Description Within Limit": "Yes" if len(description_t) <= description_limit else "No",
+                "Description Adjusted": description_adj,
+                "Search Theme (English)": theme_en,
+                f"Search Theme ({language})": theme_t,
+                "Search Theme (Back to English)": back["search_theme"],
             })
 
-            progress.progress((i + 1) / len(df), text=f"Translating row {i + 1} of {len(df)}")
-            status.caption(f"Last completed: {h['original'] or d['original'] or s['original']}")
-    except Exception as exc:  # noqa: BLE001
-        st.error(f"Translation stopped: {exc}")
-        if not rows:
-            st.stop()
-        st.info(f"Showing the {len(rows)} rows completed before the error.")
+        except ModelError as exc:
+            failed.append(f"Row {i + 1}: {exc}")
+            rows.append({
+                "Headline (English)": headline_en,
+                f"Headline ({language})": "",
+                "Headline (Back to English)": "",
+                "Headline Chars": 0,
+                "Headline Within Limit": "",
+                "Headline Adjusted": "FAILED",
+                "Description (English)": description_en,
+                f"Description ({language})": "",
+                "Description (Back to English)": "",
+                "Description Chars": 0,
+                "Description Within Limit": "",
+                "Description Adjusted": "FAILED",
+                "Search Theme (English)": theme_en,
+                f"Search Theme ({language})": "",
+                "Search Theme (Back to English)": "",
+            })
+
+        progress.progress((i + 1) / len(df), text=f"Translating row {i + 1} of {len(df)}")
+        status.caption(f"Last row: {headline_en or description_en or theme_en}")
+        if pause:
+            time.sleep(pause)
 
     progress.empty()
     status.empty()
-    out = pd.DataFrame(rows)
-    st.session_state["result"] = out
+    st.session_state["result"] = pd.DataFrame(rows)
     st.session_state["language"] = language
+    st.session_state["failed"] = failed
 
 if "result" in st.session_state:
     out = st.session_state["result"]
     lang = st.session_state["language"]
+    failed = st.session_state.get("failed", [])
 
-    adjusted_h = (out["Headline Adjusted"] != "No").sum()
-    adjusted_d = (out["Description Adjusted"] != "No").sum()
-    flagged = (out["Headline Within Limit"] == "No").sum() + (out["Description Within Limit"] == "No").sum()
+    if failed:
+        st.error(f"{len(failed)} row(s) failed. Everything else completed.")
+        with st.expander("What went wrong"):
+            for line in failed:
+                st.code(line)
+
+    adjusted_h = int((~out["Headline Adjusted"].isin(["No", "FAILED"])).sum())
+    adjusted_d = int((~out["Description Adjusted"].isin(["No", "FAILED"])).sum())
+    flagged = int((out["Headline Within Limit"] == "No").sum() + (out["Description Within Limit"] == "No").sum())
 
     c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Rows translated", len(out))
-    c2.metric("Headlines adjusted", int(adjusted_h))
-    c3.metric("Descriptions adjusted", int(adjusted_d))
-    c4.metric("Still over limit", int(flagged))
+    c1.metric("Rows processed", len(out))
+    c2.metric("Headlines adjusted", adjusted_h)
+    c3.metric("Descriptions adjusted", adjusted_d)
+    c4.metric("Still over limit", flagged)
 
     if flagged:
-        st.warning("Some fields could not be brought under the limit automatically — check the rows marked 'needs review'.")
+        st.warning("Some fields couldn't be brought under the limit automatically — check the rows marked 'needs review'.")
 
     st.subheader("Results")
     st.dataframe(out, use_container_width=True, hide_index=True)
@@ -445,8 +535,8 @@ if "result" in st.session_state:
     )
 
 st.markdown(
-    f"<hr style='border:0;border-top:1px solid #e4e4ea;margin-top:2.5rem'>"
-    f"<p style='color:#8a8da3;font-size:0.8rem'>Summit Media — internal tool. "
-    f"Machine translation should be reviewed by a native speaker before launch.</p>",
+    "<hr style='border:0;border-top:1px solid #e4e4ea;margin-top:2.5rem'>"
+    "<p style='color:#8a8da3;font-size:0.8rem'>Summit Media — internal tool. "
+    "Machine translation should be reviewed by a native speaker before launch.</p>",
     unsafe_allow_html=True,
 )
