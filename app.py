@@ -7,6 +7,7 @@ English so any changes can be checked.
 
 from __future__ import annotations
 
+import difflib
 import io
 import json
 import os
@@ -223,6 +224,16 @@ Give the most faithful, natural translation you can. Do NOT shorten, summarise,
 rewrite or "optimise" anything at this stage. If a field is empty, return an
 empty string for it.
 
+Fidelity rules — these matter more than elegance:
+- Translate every meaningful word. Do not drop verbs, calls to action, or
+  qualifiers because the target language has a neat single word for the idea.
+- Keep the grammatical form. If the English is an imperative call to action,
+  the translation must stay an imperative call to action — do not collapse it
+  into a bare noun. For example, "Shop the winter sale" must keep its verb; a
+  bare noun like "Winterschlussverkauf" would be wrong because the instruction
+  to shop has been lost.
+- Keep numbers, percentages, prices, timeframes and brand names exactly.
+
 Headline: "{headline}"
 Description: "{description}"
 Search theme: "{theme}"
@@ -259,24 +270,111 @@ Return only JSON: {{"translation": "...", "characters": <integer>}}"""
     return str(call_model(prompt, temperature=0.4).get("translation", "") or "").strip()
 
 
-def back_translate_row(headline: str, description: str, theme: str, language: str) -> dict:
-    prompt = f"""Translate each of these {language} Google Ads fields into English.
-Be literal and faithful so a reviewer can see exactly what the {language} copy
-says. Do not improve or embellish. If a field is empty, return an empty string.
+def normalise(text: str) -> str:
+    return re.sub(r"[^a-z0-9äöüßàâçéèêëîïôùûñáíóúü%]+", "", text.lower())
 
+
+def is_echo(source: str, result: str) -> bool:
+    """The model sometimes copies the source straight into the output field."""
+    if not source or not result:
+        return False
+    # Short words are often identical in both languages ("Sale", "Bonus", "Set"),
+    # so only treat longer phrases as suspicious.
+    return len(source) > 6 and normalise(source) == normalise(result)
+
+
+def back_translate_one(text: str, language: str, field: str) -> str:
+    """Single-field fallback with a worked example — used when the batch echoes."""
+    if not text:
+        return ""
+    prompt = f"""You are translating OUT of {language} and INTO English.
+
+The input below is written in {language}. Your output must be written in
+English. Never repeat the {language} text back. Be literal and faithful — a
+reviewer is using your English to check what the {language} copy actually says,
+so do not improve, shorten or embellish it.
+
+Worked example (German to English):
+Input: "Gratis Lieferung am Folgetag"
+Output: {{"english": "Free delivery the next day"}}
+
+Now do the same for this {language} {field}.
+Input: "{text}"
+
+Return only JSON: {{"english": "<the English translation>"}}"""
+    return str(call_model(prompt, temperature=0.0).get("english", "") or "").strip()
+
+
+def back_translate_row(headline: str, description: str, theme: str, language: str) -> dict:
+    prompt = f"""You are translating OUT of {language} and INTO English.
+
+Each field below is written in {language}. Every value you return must be
+written in English. Never copy the {language} text into your answer — if your
+output for a field looks the same as the input, you have made a mistake.
+
+Be literal and faithful: a reviewer is using your English to check what the
+{language} copy actually says, so do not improve, shorten or embellish it. If a
+field is empty, return an empty string for it.
+
+Worked example (German to English):
+Input headline: "Gratis Lieferung am Folgetag"
+Correct output: "Free delivery the next day"
+Wrong output: "Gratis Lieferung am Folgetag"
+
+Now translate these {language} fields into English:
 Headline: "{headline}"
 Description: "{description}"
 Search theme: "{theme}"
 
 Return only JSON, exactly this shape:
-{{"headline": "...", "description": "...", "search_theme": "..."}}"""
+{{"headline": "<English>", "description": "<English>", "search_theme": "<English>"}}"""
 
     data = call_model(prompt, temperature=0.0)
-    return {
+    result = {
         "headline": str(data.get("headline", "") or "").strip(),
         "description": str(data.get("description", "") or "").strip(),
         "search_theme": str(data.get("search_theme", "") or "").strip(),
     }
+
+    # Retry any field the model simply echoed, one at a time.
+    for key, source, label in (
+        ("headline", headline, "headline"),
+        ("description", description, "description"),
+        ("search_theme", theme, "search theme"),
+    ):
+        if is_echo(source, result[key]):
+            retry = back_translate_one(source, language, label)
+            if retry and not is_echo(source, retry):
+                result[key] = retry
+        elif source and not result[key]:
+            retry = back_translate_one(source, language, label)
+            if retry:
+                result[key] = retry
+
+    return result
+
+
+STOPWORDS = {
+    "the", "a", "an", "and", "or", "to", "for", "of", "on", "in", "with",
+    "your", "our", "at", "is", "it", "from", "by", "this", "that",
+}
+
+
+def meaning_check(source_en: str, back_en: str) -> str:
+    """Free, local check for meaning drift — no extra API calls."""
+    if not source_en.strip() or not back_en.strip():
+        return ""
+    words_in = set(re.findall(r"[a-z0-9%]+", source_en.lower())) - STOPWORDS
+    words_out = set(re.findall(r"[a-z0-9%]+", back_en.lower())) - STOPWORDS
+    if not words_in:
+        return ""
+    coverage = len(words_in & words_out) / len(words_in)
+    ratio = difflib.SequenceMatcher(None, source_en.lower(), back_en.lower()).ratio()
+    if coverage >= 0.75 or ratio >= 0.85:
+        return "Match"
+    if coverage >= 0.5:
+        return "Close — check wording"
+    return "Review — meaning may have shifted"
 
 
 def hard_trim(text: str, limit: int) -> str:
@@ -455,15 +553,18 @@ if st.button("Translate", type="primary"):
                 "Headline Chars": len(headline_t),
                 "Headline Within Limit": "Yes" if len(headline_t) <= headline_limit else "No",
                 "Headline Adjusted": headline_adj,
+                "Headline Meaning Check": meaning_check(headline_en, back["headline"]),
                 "Description (English)": description_en,
                 f"Description ({language})": description_t,
                 "Description (Back to English)": back["description"],
                 "Description Chars": len(description_t),
                 "Description Within Limit": "Yes" if len(description_t) <= description_limit else "No",
                 "Description Adjusted": description_adj,
+                "Description Meaning Check": meaning_check(description_en, back["description"]),
                 "Search Theme (English)": theme_en,
                 f"Search Theme ({language})": theme_t,
                 "Search Theme (Back to English)": back["search_theme"],
+                "Search Theme Meaning Check": meaning_check(theme_en, back["search_theme"]),
             })
 
         except ModelError as exc:
@@ -475,15 +576,18 @@ if st.button("Translate", type="primary"):
                 "Headline Chars": 0,
                 "Headline Within Limit": "",
                 "Headline Adjusted": "FAILED",
+                "Headline Meaning Check": "",
                 "Description (English)": description_en,
                 f"Description ({language})": "",
                 "Description (Back to English)": "",
                 "Description Chars": 0,
                 "Description Within Limit": "",
                 "Description Adjusted": "FAILED",
+                "Description Meaning Check": "",
                 "Search Theme (English)": theme_en,
                 f"Search Theme ({language})": "",
                 "Search Theme (Back to English)": "",
+                "Search Theme Meaning Check": "",
             })
 
         progress.progress((i + 1) / len(df), text=f"Translating row {i + 1} of {len(df)}")
@@ -512,14 +616,24 @@ if "result" in st.session_state:
     adjusted_d = int((~out["Description Adjusted"].isin(["No", "FAILED"])).sum())
     flagged = int((out["Headline Within Limit"] == "No").sum() + (out["Description Within Limit"] == "No").sum())
 
-    c1, c2, c3, c4 = st.columns(4)
+    drift_cols = [c for c in out.columns if c.endswith("Meaning Check")]
+    drifted = int(sum((out[c].astype(str).str.startswith(("Close", "Review"))).sum() for c in drift_cols))
+
+    c1, c2, c3, c4, c5 = st.columns(5)
     c1.metric("Rows processed", len(out))
     c2.metric("Headlines adjusted", adjusted_h)
     c3.metric("Descriptions adjusted", adjusted_d)
     c4.metric("Still over limit", flagged)
+    c5.metric("Wording to review", drifted)
 
     if flagged:
         st.warning("Some fields couldn't be brought under the limit automatically — check the rows marked 'needs review'.")
+    if drifted:
+        st.info(
+            f"{drifted} field(s) came back from the round trip meaningfully different from the "
+            "English source. That's not always wrong — languages differ — but it's where to look "
+            "first. See the Meaning Check columns."
+        )
 
     st.subheader("Results")
     st.dataframe(out, use_container_width=True, hide_index=True)
