@@ -249,8 +249,16 @@ Return only JSON, exactly this shape:
     }
 
 
-def shorten(source_en: str, current: str, language: str, field: str, limit: int, attempt: int) -> str:
-    nudge = "Your previous attempt was still too long — cut harder this time." if attempt > 1 else ""
+def shorten_candidates(
+    source_en: str, current: str, language: str, field: str, limit: int, attempt: int
+) -> list[str]:
+    """Ask for several complete alternatives at once, then pick the best that fits."""
+    nudge = (
+        "Your previous attempt was still too long. Cut harder — drop a whole idea "
+        "if you must, but the result must still be a complete phrase."
+        if attempt > 1
+        else ""
+    )
     prompt = f"""{BRIEF}
 
 This {language} Google Ads {field} is too long for the ad format.
@@ -259,15 +267,46 @@ English source: "{source_en}"
 Current {language} version: "{current}" ({len(current)} characters)
 Hard limit: {limit} characters, including spaces and punctuation.
 
-Rewrite it in {language} so it is {limit} characters or fewer. Keep the core
-message, offer and call to action. You may use shorter synonyms, drop filler
-words, or restructure the phrase. Do not use ellipses, do not abbreviate brand
-names, and do not leave the phrase mid-sentence. Count the characters carefully
-before answering. {nudge}
+Write THREE different {language} alternatives, each {limit} characters or fewer.
 
-Return only JSON: {{"translation": "...", "characters": <integer>}}"""
+Every alternative must be a complete, grammatical, natural phrase that a native
+speaker would accept as finished ad copy. This is the most important rule:
+- Never end on a preposition, article, possessive or conjunction.
+- Never cut a phrase off mid-thought. "Werde fit mit unseren" is unacceptable
+  because it dangles; "Werde fit mit uns" is acceptable because it is complete.
+- Never use ellipses or abbreviate brand names.
+- If you cannot fit the full idea, express a smaller but complete idea instead.
 
-    return str(call_model(prompt, temperature=0.4).get("translation", "") or "").strip()
+Keep as much of the offer and call to action as the limit allows. Count the
+characters in each alternative carefully before answering. {nudge}
+
+Return only JSON: {{"options": ["<alt 1>", "<alt 2>", "<alt 3>"]}}"""
+
+    data = call_model(prompt, temperature=0.5)
+    options = data.get("options", [])
+    if isinstance(options, str):
+        options = [options]
+    return [str(o).strip() for o in options if str(o).strip()]
+
+
+def enforce_limit(source_en: str, translated: str, language: str, field: str, limit: int) -> tuple[str, str]:
+    """Returns (final_text, status). Never truncates mechanically — a cut-off
+    fragment is worse than an honest failure, so an unfittable field is marked
+    FAILED and keeps its full translation for a human to rewrite."""
+    if not translated or len(translated) <= limit:
+        return translated, "No"
+
+    best = translated
+    for attempt in range(1, 4):
+        options = shorten_candidates(source_en, best, language, field, limit, attempt)
+        fitting = [o for o in options if len(o) <= limit]
+        if fitting:
+            # Longest one that fits retains the most meaning.
+            return max(fitting, key=len), "Yes — shortened to fit"
+        if options:
+            best = min(options, key=len)
+
+    return best, "FAILED — no version fits the limit"
 
 
 def normalise(text: str) -> str:
@@ -364,6 +403,8 @@ def meaning_check(source_en: str, back_en: str) -> str:
     """Free, local check for meaning drift — no extra API calls."""
     if not source_en.strip() or not back_en.strip():
         return ""
+    if looks_incomplete(back_en):
+        return "FAIL — reads as cut off"
     words_in = set(re.findall(r"[a-z0-9%]+", source_en.lower())) - STOPWORDS
     words_out = set(re.findall(r"[a-z0-9%]+", back_en.lower())) - STOPWORDS
     if not words_in:
@@ -377,11 +418,19 @@ def meaning_check(source_en: str, back_en: str) -> str:
     return "Review — meaning may have shifted"
 
 
-def hard_trim(text: str, limit: int) -> str:
-    if len(text) <= limit:
-        return text
-    cut = text[:limit].rsplit(" ", 1)[0].rstrip(" ,;:-–—")
-    return cut if cut else text[:limit]
+DANGLING_WORDS = {
+    "our", "your", "the", "a", "an", "with", "and", "or", "for", "to", "of",
+    "in", "on", "at", "by", "from", "is", "are", "was", "were", "that", "this",
+    "my", "its", "their", "his", "her", "up", "as", "but", "than", "into",
+    "over", "without", "about", "under", "every", "all", "more", "most",
+}
+
+
+def looks_incomplete(text_en: str) -> bool:
+    """The back-translation is English, so a dangling function word at the end
+    is a reliable sign the target-language copy was cut off mid-thought."""
+    words = re.findall(r"[a-z']+", text_en.lower())
+    return bool(words) and words[-1] in DANGLING_WORDS
 
 
 def enforce_limit(source_en: str, translated: str, language: str, field: str, limit: int) -> tuple[str, str]:
@@ -575,14 +624,14 @@ if st.button("Translate", type="primary"):
                 "Headline (Back to English)": "",
                 "Headline Chars": 0,
                 "Headline Within Limit": "",
-                "Headline Adjusted": "FAILED",
+                "Headline Adjusted": "FAILED — API error",
                 "Headline Meaning Check": "",
                 "Description (English)": description_en,
                 f"Description ({language})": "",
                 "Description (Back to English)": "",
                 "Description Chars": 0,
                 "Description Within Limit": "",
-                "Description Adjusted": "FAILED",
+                "Description Adjusted": "FAILED — API error",
                 "Description Meaning Check": "",
                 "Search Theme (English)": theme_en,
                 f"Search Theme ({language})": "",
@@ -612,27 +661,36 @@ if "result" in st.session_state:
             for line in failed:
                 st.code(line)
 
-    adjusted_h = int((~out["Headline Adjusted"].isin(["No", "FAILED"])).sum())
-    adjusted_d = int((~out["Description Adjusted"].isin(["No", "FAILED"])).sum())
-    flagged = int((out["Headline Within Limit"] == "No").sum() + (out["Description Within Limit"] == "No").sum())
-
     drift_cols = [c for c in out.columns if c.endswith("Meaning Check")]
-    drifted = int(sum((out[c].astype(str).str.startswith(("Close", "Review"))).sum() for c in drift_cols))
+    needs_review = int(sum(
+        out[c].astype(str).str.startswith(("Close", "Review", "FAIL")).sum() for c in drift_cols
+    ))
+    hard_fails = int(sum(
+        out[c].astype(str).str.startswith("FAIL").sum()
+        for c in ("Headline Adjusted", "Description Adjusted", *drift_cols)
+    ))
+
+    adjusted_h = int(out["Headline Adjusted"].astype(str).str.startswith("Yes").sum())
+    adjusted_d = int(out["Description Adjusted"].astype(str).str.startswith("Yes").sum())
 
     c1, c2, c3, c4, c5 = st.columns(5)
     c1.metric("Rows processed", len(out))
     c2.metric("Headlines adjusted", adjusted_h)
     c3.metric("Descriptions adjusted", adjusted_d)
-    c4.metric("Still over limit", flagged)
-    c5.metric("Wording to review", drifted)
+    c4.metric("Failed", hard_fails)
+    c5.metric("Wording to review", needs_review)
 
-    if flagged:
-        st.warning("Some fields couldn't be brought under the limit automatically — check the rows marked 'needs review'.")
-    if drifted:
+    if hard_fails:
+        st.error(
+            f"{hard_fails} field(s) failed. These are marked FAIL and are not usable as-is — "
+            "either no version could be made to fit the character limit, or the copy reads as "
+            "cut off. The full translation is kept in the CSV so it can be rewritten by hand."
+        )
+    if needs_review > hard_fails:
         st.info(
-            f"{drifted} field(s) came back from the round trip meaningfully different from the "
-            "English source. That's not always wrong — languages differ — but it's where to look "
-            "first. See the Meaning Check columns."
+            "Some fields came back from the round trip meaningfully different from the English "
+            "source. That's not always wrong — languages differ — but it's where to look first. "
+            "See the Meaning Check columns."
         )
 
     st.subheader("Results")
